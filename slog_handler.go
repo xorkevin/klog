@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -12,68 +13,147 @@ import (
 )
 
 var slogBuiltinKeys = map[string]struct{}{
+	slog.TimeKey:    {},
 	slog.LevelKey:   {},
+	slog.SourceKey:  {},
 	slog.MessageKey: {},
 }
 
 type (
 	// SlogHandler writes logs to an [slog.Handler]
 	SlogHandler struct {
-		FieldTime    string
-		FieldTimeLoc *time.Location
-		FieldSrc     string
-		FieldMod     string
-		ModSeparator string
-		Mod          string
+		fieldMod     string
+		modSeparator string
+		mod          string
+		attrs        []Attr
 		attrKeySet   map[string]struct{}
 		slogHandler  slog.Handler
+		baseHandler  slog.Handler
+	}
+
+	// SlogHandlerOpts are options for configuring an slog handler adapter
+	SlogHandlerOpts struct {
+		FieldMod     string
+		ModSeparator string
+	}
+
+	// CommonSlogHandlerOpts are options for configuring a common slog handler
+	CommonSlogHandlerOpts struct {
+		Level           slog.Leveler
+		FieldTime       string
+		FieldTimeLoc    *time.Location
+		FieldTimeFormat string
+		FieldSrc        string
+		ReplaceAttr     func(groups []string, a slog.Attr) slog.Attr
 	}
 )
 
 // NewSlogHandler creates a new [*SlogHandler]
-func NewSlogHandler(handler slog.Handler) *SlogHandler {
+func NewSlogHandler(handler slog.Handler, opts *SlogHandlerOpts) *SlogHandler {
+	if opts == nil {
+		opts = &SlogHandlerOpts{
+			FieldMod:     "mod",
+			ModSeparator: ".",
+		}
+	}
 	return &SlogHandler{
-		FieldTime:    "t",
-		FieldTimeLoc: time.UTC,
-		FieldSrc:     "src",
-		FieldMod:     "mod",
-		ModSeparator: ".",
-		Mod:          "",
+		fieldMod:     opts.FieldMod,
+		modSeparator: opts.ModSeparator,
+		mod:          "",
+		attrs:        nil,
 		attrKeySet:   map[string]struct{}{},
 		slogHandler:  handler,
+		baseHandler:  handler,
 	}
 }
 
-func NewTextSlogHandler(w io.Writer) *SlogHandler {
-	return NewSlogHandler(
-		slog.NewTextHandler(w,
-			&slog.HandlerOptions{
-				Level: LevelDebug,
-			},
-		),
-	)
+func copyCommonHandlerOptsWithDefault(commonOpts *CommonSlogHandlerOpts) *CommonSlogHandlerOpts {
+	if commonOpts != nil {
+		return &CommonSlogHandlerOpts{
+			Level:           commonOpts.Level,
+			FieldTime:       commonOpts.FieldTime,
+			FieldTimeLoc:    commonOpts.FieldTimeLoc,
+			FieldTimeFormat: commonOpts.FieldTimeFormat,
+			FieldSrc:        commonOpts.FieldSrc,
+			ReplaceAttr:     commonOpts.ReplaceAttr,
+		}
+	}
+	return &CommonSlogHandlerOpts{
+		Level:           LevelInfo,
+		FieldTime:       "t",
+		FieldTimeLoc:    nil,
+		FieldTimeFormat: time.RFC3339Nano,
+		FieldSrc:        "src",
+		ReplaceAttr:     nil,
+	}
 }
 
-func NewJSONSlogHandler(w io.Writer) *SlogHandler {
-	return NewSlogHandler(
-		slog.NewJSONHandler(w,
-			&slog.HandlerOptions{
-				Level: LevelDebug,
-			},
-		),
-	)
+func (c *CommonSlogHandlerOpts) replaceAttr(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 {
+		switch a.Key {
+		case slog.TimeKey:
+			{
+				if c.FieldTime == "" {
+					return Attr{}
+				}
+				return AString(c.FieldTime, a.Value.Time().In(c.FieldTimeLoc).Format(c.FieldTimeFormat))
+			}
+		case slog.SourceKey:
+			{
+				if c.FieldSrc == "" {
+					return Attr{}
+				}
+				src, ok := a.Value.Any().(*slog.Source)
+				if !ok || src == nil || (*src == slog.Source{}) {
+					return a
+				}
+				return AGroup(
+					c.FieldSrc,
+					AString("fn", src.Function),
+					AString("file", src.File+":"+strconv.Itoa(src.Line)),
+				)
+			}
+		}
+	}
+	if c.ReplaceAttr != nil {
+		return c.ReplaceAttr(groups, a)
+	}
+	return a
+}
+
+func (c *CommonSlogHandlerOpts) toSlogHandlerOptions() *slog.HandlerOptions {
+	if c.FieldTimeLoc == nil {
+		c.FieldTimeLoc = time.UTC
+	}
+	return &slog.HandlerOptions{
+		Level:       c.Level,
+		AddSource:   c.FieldSrc != "",
+		ReplaceAttr: c.replaceAttr,
+	}
+}
+
+func NewTextSlogHandler(w io.Writer, commonOpts *CommonSlogHandlerOpts, opts *SlogHandlerOpts) *SlogHandler {
+	commonOpts = copyCommonHandlerOptsWithDefault(commonOpts)
+	if commonOpts.FieldTimeLoc == nil {
+		commonOpts.FieldTimeLoc = time.Local
+	}
+	return NewSlogHandler(slog.NewTextHandler(w, commonOpts.toSlogHandlerOptions()), opts)
+}
+
+func NewJSONSlogHandler(w io.Writer, commonOpts *CommonSlogHandlerOpts, opts *SlogHandlerOpts) *SlogHandler {
+	commonOpts = copyCommonHandlerOptsWithDefault(commonOpts)
+	return NewSlogHandler(slog.NewJSONHandler(w, commonOpts.toSlogHandlerOptions()), opts)
 }
 
 func (h *SlogHandler) clone() *SlogHandler {
 	return &SlogHandler{
-		FieldTime:    h.FieldTime,
-		FieldTimeLoc: h.FieldTimeLoc,
-		FieldSrc:     h.FieldSrc,
-		FieldMod:     h.FieldMod,
-		ModSeparator: h.ModSeparator,
-		Mod:          h.Mod,
+		fieldMod:     h.fieldMod,
+		modSeparator: h.modSeparator,
+		mod:          h.mod,
+		attrs:        slices.Clone(h.attrs),
 		attrKeySet:   maps.Clone(h.attrKeySet),
 		slogHandler:  h.slogHandler,
+		baseHandler:  h.baseHandler,
 	}
 }
 
@@ -81,7 +161,7 @@ func (h *SlogHandler) checkAttrKey(k string) bool {
 	if k == "" {
 		return true
 	}
-	if k == h.FieldTime || k == h.FieldSrc || k == h.FieldMod {
+	if k == h.fieldMod {
 		return true
 	}
 	if _, ok := slogBuiltinKeys[k]; ok {
@@ -98,23 +178,7 @@ func (h *SlogHandler) Enabled(ctx context.Context, level Level) bool {
 }
 
 func (h *SlogHandler) Handle(ctx context.Context, r Record) error {
-	r2 := NewRecord(time.Time{}, r.Level, r.Message, 0)
-	if h.FieldTime != "" && !r.Time.IsZero() {
-		r2.AddAttrs(AString(h.FieldTime, r.Time.In(h.FieldTimeLoc).Format(time.RFC3339Nano)))
-	}
-	if h.FieldSrc != "" && r.PC != 0 {
-		frame := linecaller(r.PC)
-		r2.AddAttrs(
-			AGroup(
-				h.FieldSrc,
-				AString("fn", frame.Function),
-				AString("file", frame.File+":"+strconv.Itoa(frame.Line)),
-			),
-		)
-	}
-	if h.FieldMod != "" && h.Mod != "" {
-		r2.AddAttrs(AString(h.FieldMod, h.Mod))
-	}
+	r2 := NewRecord(r.Time, r.Level, r.Message, r.PC)
 	attrKeys := map[string]struct{}{}
 	addFilteredAttrs := func(attr Attr) bool {
 		if h.checkAttrKey(attr.Key) {
@@ -155,21 +219,26 @@ func (e errLogValuer) LogValue() slog.Value {
 
 func (h *SlogHandler) Subhandler(modSegment string, attrs []Attr) Handler {
 	h2 := h.clone()
+	addMod := false
 	if modSegment != "" {
-		h2.Mod += h2.ModSeparator + modSegment
+		h2.mod += h2.modSeparator + modSegment
+		if h2.fieldMod != "" {
+			addMod = true
+		}
 	}
+	addAttrs := false
 	if len(attrs) > 0 {
-		attrsToAdd := make([]Attr, 0, len(attrs))
 		for _, i := range attrs {
 			if h2.checkAttrKey(i.Key) {
 				continue
 			}
 			h2.attrKeySet[i.Key] = struct{}{}
-			attrsToAdd = append(attrsToAdd, i)
+			h2.attrs = append(h2.attrs, i)
+			addAttrs = true
 		}
-		if len(attrsToAdd) > 0 {
-			h2.slogHandler = h2.slogHandler.WithAttrs(attrsToAdd)
-		}
+	}
+	if addMod || addAttrs {
+		h2.slogHandler = h2.baseHandler.WithAttrs([]Attr{AString(h2.fieldMod, h2.mod)}).WithAttrs(h2.attrs)
 	}
 	return h2
 }

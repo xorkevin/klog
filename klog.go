@@ -2,6 +2,7 @@ package klog
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"runtime"
 	"time"
@@ -85,9 +86,8 @@ type (
 
 	// KLogger is a context logger that writes logs to a [Handler]
 	KLogger struct {
-		handler  Handler
-		minLevel Level
-		clock    Clock
+		handler Handler
+		clock   Clock
 	}
 
 	// Clock returns the current and monotonic time
@@ -102,9 +102,8 @@ type (
 // New creates a new [Logger]
 func New(opts ...LoggerOpt) *KLogger {
 	l := &KLogger{
-		handler:  DiscardHandler,
-		minLevel: LevelInfo,
-		clock:    RealTime{},
+		handler: DiscardHandler,
+		clock:   RealTime{},
 	}
 	for _, i := range opts {
 		i(l)
@@ -126,22 +125,6 @@ func OptSubhandler(modSegment string, attrs ...Attr) LoggerOpt {
 	}
 }
 
-// OptMinLevel returns a [LoggerOpt] that sets [KLogger] minLevel
-func OptMinLevel(level Level) LoggerOpt {
-	return func(l *KLogger) {
-		l.minLevel = level
-	}
-}
-
-// OptMinLevelStr returns a [LoggerOpt] that sets [KLogger] minLevel from a string
-func OptMinLevelStr(s string) LoggerOpt {
-	var level Level
-	if err := level.UnmarshalText([]byte(s)); err != nil {
-		level = LevelInfo
-	}
-	return OptMinLevel(level)
-}
-
 // OptClock returns a [LoggerOpt] that sets [KLogger] clock
 func OptClock(c Clock) LoggerOpt {
 	return func(l *KLogger) {
@@ -151,7 +134,7 @@ func OptClock(c Clock) LoggerOpt {
 
 // Enabled implements [Logger] and returns if the logger is enabled for a level
 func (l *KLogger) Enabled(ctx context.Context, level Level) bool {
-	return level >= l.minLevel && l.handler.Enabled(ctx, level)
+	return l.handler.Enabled(ctx, level)
 }
 
 // Log implements [Logger] and logs an event to its handler
@@ -183,12 +166,11 @@ func (l *KLogger) Handler() Handler {
 	return l.handler
 }
 
-// Sublogger implements [SubLogger] and creates a new sublogger
+// Sublogger creates a new sublogger
 func (l *KLogger) Sublogger(modSegment string, attrs ...Attr) Logger {
 	return &KLogger{
-		handler:  l.handler.Subhandler(modSegment, attrs),
-		minLevel: l.minLevel,
-		clock:    l.clock,
+		handler: l.handler.Subhandler(modSegment, attrs),
+		clock:   l.clock,
 	}
 }
 
@@ -294,4 +276,52 @@ func (d discardHandler) Handle(ctx context.Context, rec Record) error {
 
 func (d discardHandler) Subhandler(modSegment string, attrs []Attr) Handler {
 	return d
+}
+
+type (
+	// MultiHandler is a handler that broadcasts all records to all handlers
+	MultiHandler struct {
+		handlers []Handler
+	}
+)
+
+// NewMultiHandler returns a handler
+func NewMultiHandler(handlers ...Handler) *MultiHandler {
+	h := make([]Handler, len(handlers))
+	copy(h, handlers)
+	return &MultiHandler{
+		handlers: h,
+	}
+}
+
+func (h *MultiHandler) Enabled(ctx context.Context, level Level) bool {
+	for _, i := range h.handlers {
+		if i.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *MultiHandler) Handle(ctx context.Context, rec Record) error {
+	var errs []error
+	for _, i := range h.handlers {
+		if !i.Enabled(ctx, rec.Level) {
+			continue
+		}
+		if err := i.Handle(ctx, rec.Clone()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (h *MultiHandler) Subhandler(modSegment string, attrs []Attr) Handler {
+	handlers := make([]Handler, 0, len(h.handlers))
+	for _, i := range h.handlers {
+		handlers = append(handlers, i.Subhandler(modSegment, attrs))
+	}
+	return &MultiHandler{
+		handlers: handlers,
+	}
 }

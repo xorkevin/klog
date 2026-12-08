@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"xorkevin.dev/kerrors"
@@ -41,8 +43,16 @@ func TestLevelLogger(t *testing.T) {
 
 		assert := require.New(t)
 
+		commonOpts := &CommonSlogHandlerOpts{
+			Level:           slog.LevelDebug,
+			FieldTime:       "t",
+			FieldTimeLoc:    nil,
+			FieldTimeFormat: time.RFC3339Nano,
+			FieldSrc:        "src",
+		}
+
 		var b bytes.Buffer
-		l := NewLevelLogger(New(OptMinLevel(LevelDebug), OptHandler(NewJSONSlogHandler(NewSyncWriter(&b)))))
+		l := NewLevelLogger(New(OptHandler(NewJSONSlogHandler(&b, commonOpts, nil))))
 		l.Debug(context.Background(), "a debug msg")
 		l.Info(context.Background(), "an info msg")
 		l.Warn(context.Background(), "a warning")
