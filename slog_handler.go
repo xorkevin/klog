@@ -238,7 +238,13 @@ func (h *SlogHandler) Subhandler(modSegment string, attrs []Attr) Handler {
 		}
 	}
 	if addMod || addAttrs {
-		h2.slogHandler = h2.baseHandler.WithAttrs([]Attr{AString(h2.fieldMod, h2.mod)}).WithAttrs(h2.attrs)
+		h2.slogHandler = h2.baseHandler
+		if h2.fieldMod != "" && h2.mod != "" {
+			h2.slogHandler = h2.slogHandler.WithAttrs([]Attr{AString(h2.fieldMod, h2.mod)})
+		}
+		if len(h2.attrs) > 0 {
+			h2.slogHandler = h2.slogHandler.WithAttrs(h2.attrs)
+		}
 	}
 	return h2
 }
